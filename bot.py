@@ -1,9 +1,10 @@
 import asyncio
+import contextlib
 import html
 import logging
 
 import aiohttp
-from aiogram import Bot, Dispatcher, F, Router, types
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
@@ -12,15 +13,22 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import Settings, load_settings
-from hh_api import EXPERIENCE_BY_LEVEL, HHClient, HHError
-from scorer import LLMUnavailable, Score, score_vacancy
+from hh_api import EXPERIENCE_BY_LEVEL, HHClient, HHError, _area_query
+from scorer import (
+    LLMUnavailable,
+    MAX_RESUME_CHARS,
+    THRESHOLDS,
+    Score,
+    check_ollama,
+    score_vacancy,
+)
 
 log = logging.getLogger(__name__)
 router = Router()
 
-MAX_RESUME_CHARS = 5000
 MAX_SALARY = 10_000_000
 CURRENCY_SYMBOLS = {"RUR": "₽", "RUB": "₽", "USD": "$", "EUR": "€", "KZT": "₸", "BYR": "Br"}
+_searches: dict[int, asyncio.Task] = {}
 
 
 class SearchForm(StatesGroup):
@@ -31,6 +39,31 @@ class SearchForm(StatesGroup):
     work_format = State()
     level = State()
     threshold = State()
+
+
+class AllowlistMiddleware(BaseMiddleware):
+    def __init__(self, allowed: frozenset[int]):
+        self._allowed = allowed
+
+    async def __call__(self, handler, event, data):
+        if not self._allowed:
+            return await handler(event, data)
+        user = data.get("event_from_user")
+        if user is not None and user.id in self._allowed:
+            return await handler(event, data)
+        if isinstance(event, types.Message):
+            await event.answer("Этот бот закрыт для посторонних.")
+        elif isinstance(event, types.CallbackQuery):
+            await event.answer("Этот бот закрыт для посторонних.", show_alert=True)
+        return None
+
+
+def cancel_user_search(user_id: int) -> bool:
+    task = _searches.pop(user_id, None)
+    if task and not task.done():
+        task.cancel()
+        return True
+    return False
 
 
 # --- Клавиатуры ---
@@ -54,7 +87,7 @@ def level_kb():
     return _kb([
         ("Без опыта / Стажёр", "lvl:junior"),
         ("Специалист (1–3 года)", "lvl:middle"),
-        ("Старший (3–6 лет)", "lvl:senior"),
+        ("Старший (от 3 лет)", "lvl:senior"),
         ("Ведущий / Руководитель", "lvl:lead"),
     ], 2)
 
@@ -68,6 +101,17 @@ def threshold_kb():
 
 
 # --- Форматирование ---
+
+def parse_salary(text: str) -> int | None:
+    raw = text.replace(" ", "").replace("\u00a0", "").replace("_", "").replace("₽", "")
+    try:
+        salary = int(raw)
+    except ValueError:
+        return None
+    if not 0 <= salary <= MAX_SALARY:
+        return None
+    return salary
+
 
 def format_salary(salary: dict | None) -> str:
     if not salary:
@@ -111,18 +155,23 @@ async def cmd_start(msg: types.Message):
         "Привет! Я ищу вакансии на hh.ru и оцениваю их под твоё резюме "
         "с помощью локальной нейросети.\n\n"
         "/search — настроить фильтры и запустить поиск\n"
-        "/cancel — отменить текущий поиск"
+        "/cancel — отменить анкету или остановить уже идущий поиск"
     )
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(msg: types.Message, state: FSMContext):
     await state.clear()
+    stopped = cancel_user_search(msg.from_user.id)
+    if stopped:
+        await msg.answer("Поиск остановлен. Нажми /search, чтобы начать заново.")
+        return
     await msg.answer("Поиск отменён. Нажми /search, чтобы начать заново.")
 
 
 @router.message(Command("search"))
 async def cmd_search(msg: types.Message, state: FSMContext):
+    cancel_user_search(msg.from_user.id)
     await state.clear()
     await msg.answer(
         "🔍 Введи ключевые слова, до двух через запятую "
@@ -159,10 +208,14 @@ async def on_keywords(msg: types.Message, state: FSMContext):
 
 @router.message(SearchForm.city_input, F.text)
 async def on_city(msg: types.Message, state: FSMContext, hh: HHClient):
+    query = msg.text.strip()
+    if _area_query(query) is None:
+        await msg.answer("Напиши название подлиннее: «Питер», «Казань» или «Россия».")
+        return
     try:
-        areas = await hh.find_areas(msg.text.strip())
+        areas = await hh.find_areas(query)
     except HHError as e:
-        await msg.answer(f"Не удалось загрузить список городов: {html.escape(str(e))}")
+        await msg.answer(f"Не удалось загрузить список городов: {e}")
         return
 
     if not areas:
@@ -219,14 +272,9 @@ async def on_resume(msg: types.Message, state: FSMContext):
 
 @router.message(SearchForm.salary, F.text)
 async def on_salary(msg: types.Message, state: FSMContext):
-    raw = msg.text.replace(" ", "").replace("_", "").replace("₽", "")
-    try:
-        salary = int(raw)
-    except ValueError:
-        salary = None
-
+    salary = parse_salary(msg.text)
     limit = f"{MAX_SALARY:,}".replace(",", " ")
-    if salary is None or not 0 <= salary <= MAX_SALARY:
+    if salary is None:
         await msg.answer(
             f"Введи число от 0 до {limit}, например <code>100000</code>.",
             parse_mode="HTML",
@@ -271,14 +319,86 @@ async def on_threshold(
     hh: HHClient,
     http: aiohttp.ClientSession,
     settings: Settings,
+    llm: asyncio.Semaphore,
 ):
-    threshold = int(call.data.split(":", 1)[1])
+    raw = call.data.split(":", 1)[1]
+    if raw not in {str(item) for item in THRESHOLDS}:
+        await call.answer("Неизвестный порог. Нажми /search.", show_alert=True)
+        return
+    threshold = int(raw)
     data = await state.get_data()
+    needed = ("keywords", "area", "remote", "level", "resume")
+    if any(key not in data for key in needed):
+        await state.clear()
+        await call.answer("Анкета устарела. Нажми /search.", show_alert=True)
+        return
+
     await state.clear()
     await call.answer()
+    user_id = call.from_user.id
+    cancel_user_search(user_id)
+    status = await call.message.edit_text(
+        f"🔄 Ищу вакансии (порог {threshold}%)…\n/cancel — остановить"
+    )
+    task = asyncio.create_task(
+        _run_search(
+            message=status,
+            user_id=user_id,
+            data=data,
+            threshold=threshold,
+            hh=hh,
+            http=http,
+            settings=settings,
+            llm=llm,
+        ),
+        name=f"search-{user_id}",
+    )
+    _searches[user_id] = task
 
-    status = await call.message.edit_text(f"🔄 Ищу вакансии (порог {threshold}%)…")
 
+async def _run_search(
+    *,
+    message: types.Message,
+    user_id: int,
+    data: dict,
+    threshold: int,
+    hh: HHClient,
+    http: aiohttp.ClientSession,
+    settings: Settings,
+    llm: asyncio.Semaphore,
+) -> None:
+    try:
+        await _search_and_score(
+            message=message,
+            data=data,
+            threshold=threshold,
+            hh=hh,
+            http=http,
+            settings=settings,
+            llm=llm,
+        )
+    except asyncio.CancelledError:
+        with contextlib.suppress(TelegramAPIError, asyncio.CancelledError):
+            await message.edit_text("Поиск остановлен. /search — начать заново.")
+        raise
+    except Exception:
+        log.exception("Поиск пользователя %s завершился ошибкой", user_id)
+        await safe_edit(message, "❌ Поиск прервался из-за внутренней ошибки. Попробуй /search.")
+    finally:
+        if _searches.get(user_id) is asyncio.current_task():
+            _searches.pop(user_id, None)
+
+
+async def _search_and_score(
+    *,
+    message: types.Message,
+    data: dict,
+    threshold: int,
+    hh: HHClient,
+    http: aiohttp.ClientSession,
+    settings: Settings,
+    llm: asyncio.Semaphore,
+) -> None:
     try:
         vacancies = await hh.search_vacancies(
             text=data["keywords"],
@@ -289,12 +409,12 @@ async def on_threshold(
             per_page=20,
         )
     except HHError as e:
-        await safe_edit(status, f"❌ Ошибка hh.ru: {html.escape(str(e))}")
+        await safe_edit(message, f"❌ Ошибка hh.ru: {e}")
         return
 
     if not vacancies:
         await safe_edit(
-            status,
+            message,
             "По этим фильтрам вакансий не найдено. "
             "Попробуй изменить запрос или регион (/search).",
         )
@@ -306,23 +426,27 @@ async def on_threshold(
 
     for i, vac in enumerate(vacancies, 1):
         await safe_edit(
-            status,
-            f"🤖 Оцениваю вакансии: {i}/{total}, подходящих пока: {found}",
+            message,
+            f"🤖 Оцениваю вакансии: {i}/{total}, подходящих пока: {found}\n"
+            "/cancel — остановить",
         )
+        vac = await hh.enrich_vacancy(vac)
 
         try:
-            score = await score_vacancy(
-                http,
-                url=settings.ollama_url,
-                model=settings.ollama_model,
-                vacancy=vac,
-                resume=data["resume"],
-                level=data["level"],
-            )
+            async with llm:
+                score = await score_vacancy(
+                    http,
+                    url=settings.ollama_url,
+                    model=settings.ollama_model,
+                    vacancy=vac,
+                    resume=data["resume"],
+                    level=data["level"],
+                    salary_text=format_salary(vac["salary"]),
+                )
         except LLMUnavailable as e:
             await safe_edit(
-                status,
-                f"❌ Нейросеть недоступна: {html.escape(str(e))}\n"
+                message,
+                f"❌ Нейросеть недоступна: {e}\n"
                 "Проверь, что Ollama запущена и модель скачана.",
             )
             return
@@ -334,14 +458,14 @@ async def on_threshold(
         if score.score >= threshold:
             found += 1
             try:
-                await call.message.answer(
+                await message.answer(
                     format_vacancy(vac, score),
                     parse_mode="HTML",
                     link_preview_options=types.LinkPreviewOptions(is_disabled=True),
                 )
             except TelegramAPIError as e:
                 log.warning("Не удалось отправить вакансию %s: %s", vac["id"], e)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.4)
 
     summary = f"Готово: подходящих {found} из {total}."
     if failed:
@@ -352,7 +476,7 @@ async def on_threshold(
             "Попробуй «Лояльный» или другой запрос."
         )
     summary += "\n\n/search — новый поиск."
-    await call.message.answer(summary)
+    await message.answer(summary)
 
 
 # --- Прочие сообщения ---
@@ -395,16 +519,29 @@ async def main():
     await hh.start()
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300))
 
+    warning = await check_ollama(http, settings.ollama_url, settings.ollama_model)
+    if warning:
+        log.warning("Проверка Ollama: %s", warning)
+    else:
+        log.info("Ollama готова, модель %s", settings.ollama_model)
+
+    allow = AllowlistMiddleware(settings.allowed_user_ids)
+    router.message.middleware(allow)
+    router.callback_query.middleware(allow)
+
     dp = Dispatcher()
     dp.include_router(router)
     dp["settings"] = settings
     dp["hh"] = hh
     dp["http"] = http
+    dp["llm"] = asyncio.Semaphore(1)
 
     try:
         log.info("Бот запущен")
         await dp.start_polling(bot)
     finally:
+        for task in list(_searches.values()):
+            task.cancel()
         await hh.close()
         await http.close()
         await bot.session.close()

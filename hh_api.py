@@ -3,6 +3,7 @@ import html
 import logging
 import re
 import time
+from collections.abc import Sequence
 
 import aiohttp
 
@@ -11,13 +12,30 @@ log = logging.getLogger(__name__)
 API_URL = "https://api.hh.ru"
 TOKEN_URL = "https://hh.ru/oauth/token"
 
-# hh.ru принимает одно значение experience за запрос
+# hh.ru принимает одно значение experience за запрос.
+# Для senior запрашиваем оба соседних диапазона и склеиваем выдачу.
 EXPERIENCE_BY_LEVEL = {
-    "junior": "noExperience",
-    "middle": "between1And3",
-    "senior": "between3And6",
-    "lead": "moreThan6",
+    "junior": ["noExperience"],
+    "middle": ["between1And3"],
+    "senior": ["between3And6", "moreThan6"],
+    "lead": ["moreThan6"],
 }
+
+# Короткие и разговорные названия, которых нет в справочнике hh.
+AREA_ALIASES = {
+    "питер": "санкт-петербург",
+    "спб": "санкт-петербург",
+    "петербург": "санкт-петербург",
+    "мск": "москва",
+    "екб": "екатеринбург",
+    "нск": "новосибирск",
+    "нижний": "нижний новгород",
+    "нн": "нижний новгород",
+    "ростов": "ростов-на-дону",
+    "рф": "россия",
+}
+
+MIN_AREA_QUERY = 3
 
 
 class HHError(Exception):
@@ -35,6 +53,43 @@ def _clean_html(text: str | None) -> str:
 
 def _norm(text: str) -> str:
     return text.lower().replace("ё", "е").strip()
+
+
+def _area_query(query: str) -> str | None:
+    """Нормализует запрос региона. None — строка слишком короткая для поиска."""
+    raw = _norm(query)
+    if not raw:
+        return None
+    canonical = AREA_ALIASES.get(raw, raw)
+    if raw not in AREA_ALIASES and len(canonical) < MIN_AREA_QUERY:
+        return None
+    return canonical
+
+
+def _area_matches(name: str, query: str) -> bool:
+    """Совпадение по целому имени или по началу слова, чтобы «омск» не цеплял «томск»."""
+    if name == query or name.startswith(query):
+        return True
+    tokens = re.split(r"[^a-zа-я0-9]+", name)
+    return any(token.startswith(query) for token in tokens if token)
+
+
+def match_areas(
+    areas: list[tuple[str, dict]],
+    query: str,
+    limit: int = 10,
+) -> list[dict]:
+    q = _area_query(query)
+    if not q:
+        return []
+    matched = [(norm, area) for norm, area in areas if _area_matches(norm, q)]
+    # Точное имя, затем имя с начала строки, затем города раньше регионов.
+    matched.sort(key=lambda na: (
+        na[0] != q,
+        not na[0].startswith(q),
+        na[1]["is_region"],
+    ))
+    return [area for _, area in matched[:limit]]
 
 
 class HHClient:
@@ -100,21 +155,39 @@ class HHClient:
     # Базовый GET
 
     async def _get(self, path: str, params: dict | None = None):
-        token = await self._get_app_token()
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        try:
-            async with self._session.get(f"{API_URL}{path}", params=params, headers=headers) as resp:
-                if resp.status == 401:
-                    # Токен мог протухнуть, при следующем запросе возьмём новый
-                    self._token_expires_at = 0.0
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise HHError(f"hh.ru ответил {resp.status}: {body[:200]}")
-                return await resp.json()
-        except aiohttp.ClientError as e:
-            raise HHError(f"нет связи с hh.ru: {e}") from e
-        except asyncio.TimeoutError as e:
-            raise HHError("hh.ru не ответил вовремя") from e
+        if self._session is None:
+            raise HHError("клиент hh.ru не запущен")
+
+        last_error: HHError | None = None
+        for attempt in range(3):
+            token = await self._get_app_token()
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            retry_delay: float | None = None
+            try:
+                async with self._session.get(
+                    f"{API_URL}{path}", params=params, headers=headers
+                ) as resp:
+                    if resp.status == 401 and attempt == 0:
+                        self._token_expires_at = 0.0
+                        continue
+                    if resp.status == 429 and attempt < 2:
+                        retry_delay = _retry_delay(resp.headers.get("Retry-After"))
+                    elif resp.status != 200:
+                        body = await resp.text()
+                        last_error = HHError(f"hh.ru ответил {resp.status}: {body[:200]}")
+                        break
+                    else:
+                        return await resp.json()
+            except aiohttp.ClientError as e:
+                raise HHError(f"нет связи с hh.ru: {e}") from e
+            except asyncio.TimeoutError as e:
+                raise HHError("hh.ru не ответил вовремя") from e
+
+            if retry_delay is not None:
+                log.info("hh.ru ограничил запросы, пауза %.1f с", retry_delay)
+                await asyncio.sleep(retry_delay)
+
+        raise last_error or HHError("hh.ru временно ограничил запросы")
 
     # Поиск вакансий
 
@@ -124,15 +197,51 @@ class HHClient:
         text: str,
         area: int,
         remote: bool,
-        experience: str | None = None,
+        experience: str | Sequence[str] | None = None,
         salary: int | None = None,
         per_page: int = 20,
+    ) -> list[dict]:
+        per_page = min(max(per_page, 1), 100)
+        levels = _experience_values(experience)
+        per_bucket = max(1, per_page // len(levels))
+
+        seen: set[str] = set()
+        result: list[dict] = []
+        for level in levels:
+            if len(result) >= per_page:
+                break
+            items = await self._search_page(
+                text=text,
+                area=area,
+                remote=remote,
+                experience=level,
+                salary=salary,
+                per_page=min(per_bucket, per_page - len(result)),
+            )
+            for item in items:
+                if item["id"] in seen:
+                    continue
+                seen.add(item["id"])
+                result.append(item)
+                if len(result) >= per_page:
+                    break
+        return result
+
+    async def _search_page(
+        self,
+        *,
+        text: str,
+        area: int,
+        remote: bool,
+        experience: str | None,
+        salary: int | None,
+        per_page: int,
     ) -> list[dict]:
         params: dict = {
             "text": text,
             "area": area,
             "order_by": "publication_time",
-            "per_page": min(per_page, 100),
+            "per_page": per_page,
             "page": 0,
         }
         if remote:
@@ -141,9 +250,38 @@ class HHClient:
             params["experience"] = experience
         if salary:
             params["salary"] = salary
+            params["currency"] = "RUR"
+            params["only_with_salary"] = True
 
         data = await self._get("/vacancies", params)
         return [self._normalize_vacancy(item) for item in data.get("items", [])]
+
+    async def enrich_vacancy(self, vacancy: dict) -> dict:
+        """Подмешивает полное описание. При ошибке остаётся карточка из поиска."""
+        vacancy_id = vacancy.get("id")
+        if not vacancy_id:
+            return vacancy
+        try:
+            data = await self._get(f"/vacancies/{vacancy_id}")
+        except HHError as e:
+            log.info("Вакансия %s без полного описания: %s", vacancy_id, e)
+            return vacancy
+
+        full = self._normalize_vacancy(data)
+        skills = [
+            skill["name"]
+            for skill in data.get("key_skills") or []
+            if isinstance(skill, dict) and skill.get("name")
+        ]
+        full["description"] = _clean_html(data.get("description"))
+        full["skills"] = skills
+        if not full["requirement"]:
+            full["requirement"] = vacancy.get("requirement") or ""
+        if not full["responsibility"]:
+            full["responsibility"] = vacancy.get("responsibility") or ""
+        if full["salary"] is None:
+            full["salary"] = vacancy.get("salary")
+        return full
 
     @staticmethod
     def _normalize_vacancy(item: dict) -> dict:
@@ -157,6 +295,8 @@ class HHClient:
             "url": item.get("alternate_url") or f"https://hh.ru/vacancy/{vacancy_id}",
             "requirement": _clean_html(snippet.get("requirement")),
             "responsibility": _clean_html(snippet.get("responsibility")),
+            "description": "",
+            "skills": [],
             "salary": {
                 "from": salary.get("from"),
                 "to": salary.get("to"),
@@ -167,17 +307,14 @@ class HHClient:
     # Регионы
 
     async def find_areas(self, query: str, limit: int = 10) -> list[dict]:
+        if _area_query(query) is None:
+            return []
         if self._areas is None:
             async with self._areas_lock:
                 if self._areas is None:
                     tree = await self._get("/areas")
                     self._areas = self._flatten_russia(tree)
-
-        q = _norm(query)
-        matched = [(norm, area) for norm, area in self._areas if q in norm]
-        # Точное совпадение первым, затем города, потом регионы
-        matched.sort(key=lambda na: (na[0] != q, na[1]["is_region"]))
-        return [area for _, area in matched[:limit]]
+        return match_areas(self._areas, query, limit)
 
     @staticmethod
     def _flatten_russia(tree: list) -> list[tuple[str, dict]]:
@@ -201,3 +338,20 @@ class HHClient:
                 walk(country)
                 break
         return result
+
+
+def _experience_values(experience: str | Sequence[str] | None) -> list[str | None]:
+    if experience is None:
+        return [None]
+    if isinstance(experience, str):
+        return [experience]
+    values = [item for item in experience if item]
+    return values or [None]
+
+
+def _retry_delay(header: str | None) -> float:
+    try:
+        delay = float(header) if header else 2.0
+    except ValueError:
+        delay = 2.0
+    return min(max(delay, 0.5), 15.0)
